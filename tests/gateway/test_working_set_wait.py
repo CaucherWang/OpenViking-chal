@@ -10,22 +10,19 @@ from openviking_gateway.kernel import Budget
 from openviking_gateway.tool_loop import HiddenToolLoop
 
 
-async def test_working_set_waits_for_commit_before_model_continuation(monkeypatch):
+async def test_working_set_waits_for_commit_before_model_continuation():
     release = asyncio.Event()
     entered = asyncio.Event()
     writes = []
     visible = []
 
     async def request(method, path, key, body, *, timeout):
-        assert timeout is None
+        assert timeout == 300
         assert body["wait"] and body["defer_processing"]
         writes.append(body["content"])
-        if len(writes) <= 10:
-            raise VikingError("openviking_http_409")
         entered.set()
         await release.wait()
 
-    monkeypatch.setattr(clm, "WORKING_FILE_CONFLICT_DELAYS", (0,) * 12)
     store = clm.WorkingSet(SimpleNamespace(request=request))
     gate = SimpleNamespace(
         budget=Budget(0.05),
@@ -58,7 +55,7 @@ async def test_working_set_waits_for_commit_before_model_continuation(monkeypatc
     release.set()
     await task
     assert [m["content"] for m in visible] == ["task", "edited", "continue"]
-    assert len(writes) == 11 and "edited" in writes[-1]
+    assert len(writes) == 1 and "edited" in writes[-1]
 
 
 async def test_working_set_cancellation_releases_writer_without_replaying():
@@ -75,7 +72,7 @@ async def test_working_set_cancellation_releases_writer_without_replaying():
     await entered.wait()
     second = asyncio.create_task(store.save("key", "uri", "second"))
     await asyncio.sleep(0)
-    assert client.request.await_count == 1
+    assert client.request.await_count == 2
     first.cancel()
     with pytest.raises(asyncio.CancelledError):
         await first
@@ -83,8 +80,11 @@ async def test_working_set_cancellation_releases_writer_without_replaying():
     assert client.request.await_count == 2
 
 
-async def test_unanswered_working_set_write_is_not_replayed():
-    client = SimpleNamespace(request=AsyncMock(side_effect=VikingError("openviking_unavailable")))
+@pytest.mark.parametrize(
+    "reason", ["openviking_http_409", "openviking_timeout", "openviking_unavailable"]
+)
+async def test_unanswered_working_set_write_is_not_replayed(reason):
+    client = SimpleNamespace(request=AsyncMock(side_effect=VikingError(reason)))
     with pytest.raises(ValueError):
         await clm.WorkingSet(client).save("key", "uri", "edited")
     client.request.assert_awaited_once()

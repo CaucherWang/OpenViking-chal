@@ -432,21 +432,23 @@ impl HttpClient {
         parts.next() == Some("working_set") && parts.next().is_some_and(|part| !part.is_empty())
     }
 
-    fn content_client(&self, uri: &str) -> std::borrow::Cow<'_, Self> {
+    fn content_client(&self, uri: &str) -> Result<std::borrow::Cow<'_, Self>> {
         if Self::working_set_uri(uri) {
             let mut client = self.clone();
             // Working-set operations are on the path to the next model request.
-            // reqwest's default client has no total request deadline.
-            client.base.http = reqwest::Client::new();
-            std::borrow::Cow::Owned(client)
+            client.base.http = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(600))
+                .build()
+                .map_err(|error| Error::Client(error.to_string()))?;
+            Ok(std::borrow::Cow::Owned(client))
         } else {
-            std::borrow::Cow::Borrowed(self)
+            Ok(std::borrow::Cow::Borrowed(self))
         }
     }
 
     pub async fn read(&self, uri: &str) -> Result<String> {
         let params = vec![("uri".to_string(), uri.to_string())];
-        self.content_client(uri)
+        self.content_client(uri)?
             .get("/api/v1/content/read", &params)
             .await
     }
@@ -459,7 +461,7 @@ impl HttpClient {
             ("offset".to_string(), offset.to_string()),
             ("limit".to_string(), limit.to_string()),
         ];
-        self.content_client(uri)
+        self.content_client(uri)?
             .get("/api/v1/content/read", &params)
             .await
     }
@@ -510,19 +512,8 @@ impl HttpClient {
         if let Some(acl) = acl {
             body["acl"] = acl;
         }
-        let client = self.content_client(uri);
-        loop {
-            match client.post("/api/v1/content/write", &body).await {
-                Err(crate::error::Error::Api {
-                    status: Some(409),
-                    code: Some(code),
-                    ..
-                }) if working_set && code == "RESOURCE_BUSY" => {
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                }
-                result => return result,
-            }
-        }
+        let client = self.content_client(uri)?;
+        client.post("/api/v1/content/write", &body).await
     }
 
     pub async fn set_tags(
@@ -657,7 +648,7 @@ impl HttpClient {
             ("profile".to_string(), "0".to_string()),
         ];
 
-        let client = self.content_client(uri);
+        let client = self.content_client(uri)?;
         let request = client
             .base
             .http

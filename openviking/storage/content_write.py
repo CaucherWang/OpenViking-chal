@@ -11,6 +11,7 @@ import hashlib
 import os
 import sys
 from collections import defaultdict
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -23,6 +24,7 @@ from openviking.core.namespace import (
     context_type_for_uri,
     relative_uri_path,
     uri_parts,
+    working_set_session,
 )
 from openviking.core.namespace_policy import (
     NamespaceProcessingMode,
@@ -118,6 +120,16 @@ from openviking_cli.utils import VikingURI
 from openviking_cli.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+@dataclass
+class WorkingSetEdit:
+    ctx: RequestContext
+    committed: bool = False
+
+
+working_set_edit: ContextVar[WorkingSetEdit | None] = ContextVar("working_set_edit", default=None)
+
 
 _DERIVED_FILENAMES = frozenset({".relations.json"})
 _CREATE_ALLOWED_EXTENSIONS = frozenset(
@@ -254,9 +266,43 @@ class ContentWriteCoordinator:
 
     async def _commit_content(self, uris: list[str], lease: Any, write) -> Any:
         """Write bytes and managed versions under the lease before refresh."""
+        edit = working_set_edit.get()
+        if edit is not None and len(uris) == 1 and working_set_session(uris[0]):
+            uri = uris[0]
+            fs = self._viking_fs
+            ctx = edit.ctx
+            try:
+                previous = await fs.read_file_bytes(uri, ctx=ctx)
+            except NotFoundError:
+                previous = None
+
+            async def commit_working_set():
+                try:
+                    result = await run_to_completion(write)
+                except asyncio.CancelledError:
+                    # Native I/O can finish after cancellation. The write and
+                    # its undo both settle under the original file lease.
+                    if previous is None:
+                        await run_to_completion(
+                            lambda: fs._async_agfs.rm(
+                                fs._uri_to_path(uri, ctx=ctx),
+                                fs_ctx=fs._pathlock_fs_ctx(ctx, lease),
+                            )
+                        )
+                    else:
+                        await run_to_completion(
+                            lambda: fs.write_file_bytes(uri, previous, ctx=ctx, lease_ref=lease)
+                        )
+                    raise
+                edit.committed = True
+                return result
+
+            commit = commit_working_set
+        else:
+            commit = write
         if self._content_commit is not None:
-            return await self._content_commit(uris, lease_ref=lease, write=write)
-        return await write()
+            return await self._content_commit(uris, lease_ref=lease, write=commit)
+        return await commit()
 
     async def _sanitize_text(
         self,
@@ -312,10 +358,7 @@ class ContentWriteCoordinator:
         resolve_conflicts: bool = False,
         defer_processing: bool = False,
     ) -> Dict[str, Any]:
-        parts = uri_parts(uri) if isinstance(uri, str) and uri.startswith("viking://") else []
-        if (len(parts) > 3 and parts[0] == "user" and parts[2] == "working_set") or (
-            len(parts) > 2 and parts[:2] == ["~", "working_set"]
-        ):
+        if working_set_session(uri):
             wait = True
         write = partial(
             self._write,
@@ -1878,17 +1921,22 @@ class ContentWriteCoordinator:
             )
 
         lock_path = self._viking_fs._uri_to_path(uri, ctx=ctx)
+        lock_guard = PathLockGuard(self._viking_fs._async_agfs)
         try:
-            lease = await self._viking_fs._async_agfs.pathlock_acquire_exact(lock_path)
+            lease = await lock_guard.acquire(
+                lambda: self._viking_fs._async_agfs.pathlock_acquire_exact(lock_path)
+            )
         except LockAcquisitionError as exc:
             raise ResourceBusyError(
                 f"resource is busy and cannot be written now: {uri}",
                 uri=uri,
             ) from exc
+        except BaseException:
+            await lock_guard.close()
+            raise
 
         ingest_options = ingest_options or IngestOptions()
         lock_settled = False
-        lock_guard = PathLockGuard(self._viking_fs._async_agfs, lease)
         try:
             target_state = await self._classify_locked_write_target(uri, ctx=ctx)
             target_preexisting = target_state.preexisting
@@ -2327,6 +2375,7 @@ class ContentWriteCoordinator:
 
         try:
             target_state = await self._classify_locked_write_target(uri, ctx=ctx)
+
             final_bytes = await self._commit_content(
                 [uri],
                 lease,

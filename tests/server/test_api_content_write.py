@@ -214,6 +214,142 @@ async def test_working_set_write_without_wait_flag_is_ready_on_return(client, mo
     register.assert_not_awaited()
 
 
+@pytest.mark.parametrize("previous", [None, "previous"])
+async def test_working_set_disconnect_undoes_inflight_native_write(
+    app, client, service, monkeypatch, previous
+):
+    import asyncio
+
+    import httpx
+
+    uri = "viking://~/working_set/disconnect/LIVE_CTX_MAIN.txt"
+    body = {"uri": uri, "wait": True, "defer_processing": True}
+    if previous is not None:
+        assert (
+            await client.post("/api/v1/content/write", json={**body, "content": previous})
+        ).is_success
+
+    written, disconnected, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    native_write = service.viking_fs.write_file_bytes
+
+    async def slow_write(uri, data, **kwargs):
+        await native_write(uri, data, **kwargs)
+        if data == b"cancel me":
+            written.set()
+            await finish.wait()
+
+    monkeypatch.setattr(service.viking_fs, "write_file_bytes", slow_write)
+
+    async def disconnecting_client(scope, receive, send):
+        body_received = False
+
+        async def receive_or_disconnect():
+            nonlocal body_received
+            if body_received:
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
+            message = await receive()
+            body_received = not message.get("more_body", False)
+            return message
+
+        await app(scope, receive_or_disconnect, send)
+
+    async def post_edit():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=disconnecting_client), base_url="http://testserver"
+        ) as caller:
+            return await caller.post("/api/v1/content/write", json={**body, "content": "cancel me"})
+
+    edit = asyncio.create_task(post_edit())
+    try:
+        await asyncio.wait_for(written.wait(), 10)
+        for path in ("read", "download"):
+            assert (
+                await client.get("/api/v1/content/" + path, params={"uri": uri})
+            ).status_code == 409
+        other = {**body, "uri": uri.replace("LIVE_CTX_MAIN.txt", "handoffs/b/another.txt")}
+        assert (
+            await client.post("/api/v1/content/write", json={**other, "content": "busy"})
+        ).status_code == 409
+        disconnected.set()
+        await asyncio.sleep(0.02)
+    finally:
+        finish.set()
+        response = await edit
+    assert response.status_code == 499, response.text
+    read = await client.get("/api/v1/content/read", params={"uri": uri, "raw": True})
+    if previous is None:
+        assert read.status_code == 404, read.text
+    else:
+        assert read.json()["result"] == previous
+    assert (await client.post("/api/v1/content/write", json={**body, "content": "next"})).is_success
+
+
+async def test_working_set_server_deadline_cancels_operation(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from fastapi import HTTPException
+
+    from openviking.server.routers import content
+
+    monkeypatch.setattr(content, "WORKING_SET_TIMEOUT_SECONDS", 0.02)
+    cancelled = asyncio.Event()
+
+    async def pending():
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    connection = AsyncMock()
+    connection.receive.side_effect = pending
+    with pytest.raises(HTTPException) as error:
+        await content._connected_write(connection, pending)
+    assert error.value.status_code == 504 and cancelled.is_set()
+
+
+async def test_working_set_keeps_completed_edit_on_lost_response(client, service, monkeypatch):
+    import asyncio
+
+    from openviking.server.routers import content
+
+    uri = "viking://~/working_set/lost-response/LIVE_CTX_MAIN.txt"
+    committed = asyncio.Event()
+    write = service.fs.write
+
+    async def delayed_response(**kwargs):
+        result = await write(**kwargs)
+        committed.set()
+        await asyncio.sleep(0.05)
+        return result
+
+    monitor = content._connected_write
+
+    async def disconnect_after_commit(request, operation):
+        class Connection:
+            async def receive(self):
+                await committed.wait()
+                return {"type": "http.disconnect"}
+
+        return await monitor(Connection(), operation)
+
+    monkeypatch.setattr(service.fs, "write", delayed_response)
+    monkeypatch.setattr(content, "_connected_write", disconnect_after_commit)
+    response = await client.post(
+        "/api/v1/content/write",
+        json={
+            "uri": uri,
+            "content": "committed",
+            "wait": True,
+            "defer_processing": True,
+        },
+    )
+    assert response.status_code == 499
+    read = await client.get("/api/v1/content/read", params={"uri": uri, "raw": True})
+    assert read.json()["result"] == "committed"
+
+
 async def test_inline_write_observes_worker_breaker(client, service, monkeypatch):
     from openviking.utils.circuit_breaker import CircuitBreakerOpen
 

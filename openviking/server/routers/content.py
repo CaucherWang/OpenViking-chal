@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0
 """Content endpoints for OpenViking HTTP Server."""
 
+import asyncio
 from typing import Literal, Optional
 from urllib.parse import quote
 
@@ -13,6 +14,7 @@ from openviking.core.namespace import (
     is_hidden_by_actor_peer_view,
     may_include_hidden_actor_peers,
     resolve_uri,
+    working_set_session,
 )
 from openviking.core.path_variables import resolve_path_variables
 from openviking.core.uri_validation import validate_request_viking_uri
@@ -29,6 +31,7 @@ from openviking.server.identity import RequestContext, Role
 from openviking.server.models import Response
 from openviking.server.telemetry import run_operation
 from openviking.storage.acl import AclSpec
+from openviking.storage.content_write import WorkingSetEdit, working_set_edit
 from openviking.storage.vector_ids import is_vector_record_id
 from openviking.telemetry import TelemetryRequest
 from openviking_cli.exceptions import NotFoundError, OpenVikingError, PermissionDeniedError
@@ -195,14 +198,17 @@ async def read(
     else:
         resolved = validate_request_viking_uri(resolve_path_variables(uri), _ctx)
     try:
-        if raw:
-            result = await service.fs.read(resolved, ctx=_ctx, offset=offset, limit=limit)
-        else:
-            result = await service.fs.read_visible(resolved, ctx=_ctx, offset=offset, limit=limit)
-            if offset == 0 and limit == -1:
-                live_result = await service.mcps.read_live_context(result, _ctx)
-                if live_result is not None:
-                    result = live_result
+        async with service.fs.working_set_access(resolved, _ctx):
+            if raw:
+                result = await service.fs.read(resolved, ctx=_ctx, offset=offset, limit=limit)
+            else:
+                result = await service.fs.read_visible(
+                    resolved, ctx=_ctx, offset=offset, limit=limit
+                )
+                if offset == 0 and limit == -1:
+                    live_result = await service.mcps.read_live_context(result, _ctx)
+                    if live_result is not None:
+                        result = live_result
     except AGFSNotFoundError:
         raise NotFoundError(uri, "file")
     except AGFSClientError as e:
@@ -273,7 +279,8 @@ async def download(
     service = get_service()
     uri = validate_request_viking_uri(resolve_path_variables(uri), _ctx)
     try:
-        content = await service.fs.read_file_bytes(uri, ctx=_ctx)
+        async with service.fs.working_set_access(uri, _ctx):
+            content = await service.fs.read_file_bytes(uri, ctx=_ctx)
     except AGFSNotFoundError:
         raise NotFoundError(uri, "file")
     except AGFSClientError as e:
@@ -298,32 +305,82 @@ async def download(
     )
 
 
+WORKING_SET_TIMEOUT_SECONDS = 300
+
+
+async def _connected_write(request, write):
+    # FastAPI consumed the JSON body before entering this handler.
+    async def disconnected():
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    edit = working_set_edit.get()
+    operation = asyncio.create_task(write())
+    disconnect = asyncio.create_task(disconnected())
+    try:
+        done, _ = await asyncio.wait(
+            (operation, disconnect),
+            timeout=WORKING_SET_TIMEOUT_SECONDS,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if operation in done:
+            return operation.result()
+        if disconnect in done:
+            disconnect.result()
+            raise HTTPException(499, "Working set caller disconnected")
+        raise HTTPException(504, "Working set write timed out")
+    finally:
+        disconnect.cancel()
+        if edit is None or not edit.committed:
+            operation.cancel()
+        results = await asyncio.gather(operation, disconnect, return_exceptions=True)
+        if isinstance(results[0], Exception):
+            raise results[0]
+
+
 @router.post("/write")
 async def write(
+    connection: Request,
     request: WriteContentRequest = Body(...),
     _ctx: RequestContext = Depends(get_request_context),
 ):
     """Write text content to a file (replace, append, or create) and refresh semantics/vectors."""
     service = get_service()
     uri = validate_request_viking_uri(resolve_path_variables(request.uri), _ctx)
-    execution = await run_operation(
-        operation="content.write",
-        telemetry=request.telemetry,
-        fn=lambda: service.fs.write(
-            uri=uri,
-            content=request.content,
-            ctx=_ctx,
-            mode=request.mode,
-            wait=request.wait,
-            processing_mode=request.processing_mode,
-            tags=request.tags,
-            tag_mode=request.tag_mode,
-            acl=request.acl,
-            resolve_conflicts=request.resolve_conflicts,
-            use_snapshot=request.use_snapshot,
-            defer_processing=request.defer_processing,
-        ),
-    )
+
+    async def execute():
+        return await run_operation(
+            operation="content.write",
+            telemetry=request.telemetry,
+            fn=lambda: service.fs.write(
+                uri=uri,
+                content=request.content,
+                ctx=_ctx,
+                mode=request.mode,
+                wait=request.wait,
+                processing_mode=request.processing_mode,
+                tags=request.tags,
+                tag_mode=request.tag_mode,
+                acl=request.acl,
+                resolve_conflicts=request.resolve_conflicts,
+                use_snapshot=request.use_snapshot,
+                defer_processing=request.defer_processing,
+            ),
+        )
+
+    if working_set_session(uri):
+
+        async def session_write():
+            async with service.fs.working_set_access(uri, _ctx):
+                return await execute()
+
+        token = working_set_edit.set(WorkingSetEdit(_ctx))
+        try:
+            execution = await _connected_write(connection, session_write)
+        finally:
+            working_set_edit.reset(token)
+    else:
+        execution = await execute()
     return Response(
         status="ok",
         result=execution.result,

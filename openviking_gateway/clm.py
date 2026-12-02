@@ -11,9 +11,8 @@ import asyncio
 import copy
 import re
 from bisect import bisect_left
-from itertools import accumulate, chain, repeat
+from itertools import accumulate
 from urllib.parse import urlencode
-from weakref import WeakValueDictionary
 
 import orjson
 
@@ -31,13 +30,12 @@ EDIT = "openviking_edit_context"
 LEGACY_EDIT = "openviking_context_bash"
 FILE_NAME = "LIVE_CTX_MAIN.txt"
 MAX_FILE_BYTES = 16 * 1024 * 1024
-WORKING_FILE_CONFLICT_DELAYS = (0.05, 0.15, 0.35, 1, 2, 4)
+WORKING_FILE_TIMEOUT = 300
 
 
 class WorkingSet:
     def __init__(self, viking):
         self.viking = viking
-        self._writes = WeakValueDictionary()
 
     @staticmethod
     def uri(protocol, session, branch=None, *, partition=""):
@@ -53,28 +51,16 @@ class WorkingSet:
             raise ValueError("Context file exceeds 16 MiB.")
         body = {"uri": uri, "content": text, "wait": True, "defer_processing": True}
         try:
-            lock = self._writes.setdefault((digest(key), uri), asyncio.Lock())
-            async with lock:
-                for delay in chain(WORKING_FILE_CONFLICT_DELAYS, repeat(8)):
-                    try:
-                        await self.viking.request(
-                            "POST", "/api/v1/content/write", key, body,
-                            timeout=None,
-                        )
-                        return
-                    except VikingError as error:
-                        # Only retry a rejected write. An unanswered write can
-                        # still commit on the server and must not be replayed here.
-                        if error.reason != "openviking_http_409":
-                            raise
-                        await asyncio.sleep(delay)
+            await self.viking.request(
+                "POST", "/api/v1/content/write", key, body, timeout=WORKING_FILE_TIMEOUT
+            )
         except (asyncio.TimeoutError, VikingError) as error:
             raise ValueError("Could not save the OV working file.") from error
 
     async def read(self, key, uri):
         query = urlencode({"uri": uri, "raw": "true"})
         return await self.viking.request(
-            "GET", f"/api/v1/content/read?{query}", key, timeout=None
+            "GET", f"/api/v1/content/read?{query}", key, timeout=WORKING_FILE_TIMEOUT
         )
 
     async def remove_handoff(self, key, uri):

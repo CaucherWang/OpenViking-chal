@@ -69,6 +69,8 @@ class LiveContextCLI:
         )
         if handoff is None:
             return None
+        if handoff.lock.locked():
+            return "The context edit is already being consumed."
         async with handoff.lock:
             if not self.active(handoff):
                 return None
@@ -91,6 +93,8 @@ class LiveContextCLI:
                     else:
                         receipt = None
             except (VikingError, ValueError) as error:
+                if isinstance(error, VikingError) and error.reason == "openviking_http_409":
+                    return "The OV working file is busy."
                 receipt = (
                     "Could not read the OV working file."
                     if isinstance(error, VikingError)

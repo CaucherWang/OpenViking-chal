@@ -25,6 +25,7 @@ from openviking.core.namespace import (
     is_session_uri,
     uri_leaf_name,
     uri_parts,
+    working_set_session,
 )
 from openviking.core.namespace_policy import (
     NamespaceProcessingMode,
@@ -195,6 +196,29 @@ class FSService:
 
     def _get_watch_manager(self) -> Optional["WatchManager"]:
         return self._watch_manager
+
+    @asynccontextmanager
+    async def working_set_access(self, uri: str, ctx: RequestContext):
+        session = working_set_session(uri)
+        if session is None:
+            yield
+            return
+        fs = self._ensure_initialized()
+        # A separate lock key serializes visibility across workers and handoff files.
+        # No file is created at this path.
+        path = fs._uri_to_path(session, ctx=ctx) + "/.working-set-access"
+        guard = PathLockGuard(fs._async_agfs)
+        try:
+            try:
+                await guard.acquire(
+                    lambda: fs._async_agfs.pathlock_acquire_exact(path, timeout_secs=0)
+                )
+            except LockAcquisitionError as exc:
+                raise ResourceBusyError("Another working set request is active", uri=uri) from exc
+            yield
+        finally:
+            if guard.lease is not None:
+                await guard.close()
 
     @asynccontextmanager
     async def _hold_watch_scope(

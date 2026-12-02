@@ -96,6 +96,18 @@ def uri_parts(uri: str) -> list[str]:
     return [part for part in normalized[len("viking://") :].split("/") if part]
 
 
+def working_set_session(uri: str) -> str | None:
+    """Return the session directory shared by its working file and CLI handoffs."""
+    if not isinstance(uri, str) or not uri.startswith("viking://"):
+        return None
+    parts = uri_parts(uri)
+    if len(parts) >= 3 and parts[:2] == ["~", "working_set"]:
+        return "viking://" + "/".join(parts[:3])
+    if len(parts) >= 4 and parts[0] == "user" and parts[2] == "working_set":
+        return "viking://" + "/".join(parts[:4])
+    return None
+
+
 def uri_depth(uri: str) -> int:
     """Return the number of normalized Viking URI path segments."""
     return len(uri_parts(uri))
