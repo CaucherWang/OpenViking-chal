@@ -68,6 +68,13 @@ class Policy(BaseModel):
     tool_total_seconds: float | None = Field(default=None, gt=0)
     tool_total_tokens: int | None = Field(default=None, ge=1024, le=JSON_INT_MAX)
     show_tool_calls: bool = True
+    # Experimental: the model edits its own live context.
+    clm: bool = False
+    clm_mode: Literal["tool", "cli"] = "tool"
+    clm_edit_gate: Literal["fit", "shrink"] = "fit"
+    clm_max_rounds: int = Field(default=4, ge=1, le=32)
+    clm_soft_ratio: float = Field(default=0.7, ge=0.3, le=0.9)
+    clm_hard_ratio: float = Field(default=0.95, ge=0.8, le=0.98)
     # Experimental: the model starts fresh context windows itself (needs gateway tools).
     agent_windows: bool = False
     window_soft_ratio: float = Field(default=0.7, ge=0.3, le=0.95)
@@ -89,6 +96,10 @@ class Policy(BaseModel):
 
     @model_validator(mode="after")
     def check_window_ratios(self):
+        if self.clm and (self.agent_windows or not self.gateway_tools):
+            raise ValueError("CLM requires gateway_tools and cannot combine with agent_windows")
+        if self.clm_soft_ratio >= self.clm_hard_ratio:
+            raise ValueError("clm_soft_ratio must be below clm_hard_ratio")
         if self.window_soft_ratio >= self.window_hard_ratio:
             raise ValueError("window_soft_ratio must be below window_hard_ratio")
         return self

@@ -15,21 +15,23 @@ import orjson
 from fastapi import HTTPException
 from fastapi.responses import Response, StreamingResponse
 from pydantic import ValidationError
+from starlette.requests import ClientDisconnect
 
 from openviking.core.peer_id import normalize_peer_id
 from openviking.observability.log_safety import short_hash
 
+from . import clm_budget
 from .billing import UpstreamBilling
 from .client import PEER_HEADER
 from .kernel import Budget
 from .models import KEY_PLACEHOLDER, Policy, validation_detail
 from .observe import GatewayError, RequestRecord, degrade, elapsed_ms, error_code
-from .protocols import HEARTBEAT_SECONDS, SSEDecoder, heartbeat, parse_body
+from .protocols import HEARTBEAT_SECONDS, SSEDecoder, heartbeat, parse_body, session_id
 from .storage import digest
 from .tool_executor import ToolExecutor
 from .tool_loop import HiddenToolLoop, ToolLoopError
 from .tool_protocols import ResponseCapture, stream_failure, tool_protocol
-from .tool_protocols.common import SummaryError
+from .tool_protocols.common import SummaryError, sse
 from .vendors import ARK_VENDORS, apply_vendor
 
 logger = logging.getLogger(__name__)
@@ -352,6 +354,7 @@ class ProxyRequest:
                 break
         self.protocol = PATH_PROTOCOL.get(self.path)
         self.prepared = None
+        self.response = None
         self.peer = None
         self.record = record or RequestRecord(app, request)
         # The record under construction: what the request writes however it ends.
@@ -371,7 +374,37 @@ class ProxyRequest:
                 if len(raw) > self.config.max_body_bytes:
                     raise GatewayError("body_too_large", "Request exceeds configured body limit")
             self.raw = bytes(raw)
-            self.body = await asyncio.to_thread(parse_body, self.raw) if raw else None
+        if self.path in PRIMARY_PATH.values() and self.request.method == "POST":
+            return await self._prepare_while_connected()
+        return await self._forward_request()
+
+    async def _prepare_while_connected(self):
+        async def disconnected():
+            # The body has been consumed, so this listener cannot steal upload data.
+            while (await self.request.receive())["type"] != "http.disconnect":
+                pass
+
+        lost = asyncio.create_task(disconnected())
+        processing = asyncio.create_task(self._forward_request())
+        try:
+            done, _ = await asyncio.wait((processing, lost), return_when=asyncio.FIRST_COMPLETED)
+            if processing in done:
+                return processing.result()
+            lost.result()
+            raise ClientDisconnect()
+        finally:
+            for task in (lost, processing):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(lost, processing, return_exceptions=True)
+
+    async def _forward_request(self):
+        read_time = self.metrics.get("read_ms", 0)
+        try:
+            with self.record.stage("read"):
+                self.body = await asyncio.to_thread(parse_body, self.raw) if self.raw else None
+        finally:
+            self.metrics["read_ms"] += read_time
         if isinstance(self.body, dict):
             self.metrics["stream"] = bool(self.body.get("stream"))
         original = self.body
@@ -385,6 +418,44 @@ class ProxyRequest:
         self.headers = upstream_headers(self.upstream, self.request.headers)
         if self.raw:
             self.headers.setdefault("content-type", "application/json")
+        try:
+            return await self.forward()
+        except asyncio.CancelledError:
+            if self.response is not None:
+                self.response.close()
+            await self.abort_step()
+            raise
+        except BaseException:
+            await self.abort_step()
+            raise
+
+    def step_lease_seconds(self):
+        # Renew before each hidden call. A crashed worker's reservation can be replaced.
+        return max(self.config.upstream_timeout_seconds * 2, 3600)
+
+    async def abort_step(self):
+        if self.prepared and self.prepared.step_views:
+            try:
+                await self.prepared.step_views.abort()
+            except Exception:
+                self.bookkeeping_failed("step_views")
+
+    async def forward(self):
+        if self.prepared and self.prepared.step_retry:
+            return self.retry_step()
+        if self.protocol and not self.path.endswith("count_tokens"):
+            policy = self.prepared.root["policy"] if self.prepared else self.policy
+            if policy and policy.get("clm"):
+                if self.prepared is None:
+                    raise GatewayError(
+                        "context_budget_exhausted",
+                        "CLM needs a complete, readable context to check its budget.",
+                    )
+                if await clm_budget.enforce(self.prepared, self.body, initial=True):
+                    self.raw = await asyncio.to_thread(orjson.dumps, self.body)
+                self.record.merge(self.prepared.metrics)
+        if self.prepared and self.prepared.step_views:
+            await self.prepared.step_views.begin(self.prepared, self.step_lease_seconds())
         self.started = time.monotonic()
         self.metrics["added_ms"] = elapsed_ms(self.record.started)
         self.record.attempted = True
@@ -430,6 +501,30 @@ class ProxyRequest:
         ):
             return await self.tool_response()
         return await self.observe_response()
+
+    def retry_step(self):
+        """Return the previous reply without reissuing its model or tool calls."""
+        reply = self.prepared.step_views.current["reply"]
+        self.metrics.update(status=200, step_retry=True)
+        envelope = reply["envelope"]
+        if not self.body.get("stream"):
+            return Response(orjson.dumps(envelope), media_type="application/json")
+        fields = {k: v for k, v in envelope.items() if k not in {"choices", "usage"}}
+        fields["object"] = "chat.completion.chunk"
+        message = dict(reply["message"])
+        if message.get("tool_calls"):
+            message["tool_calls"] = [
+                {**call, "index": i} for i, call in enumerate(message["tool_calls"])
+            ]
+        chunks = [
+            sse({**fields, "choices": [{"index": 0, "delta": message, "finish_reason": None}]}),
+            sse(
+                {**fields, "choices": [{"index": 0, "delta": {}, "finish_reason": reply["finish"]}]}
+            ),
+        ]
+        if (self.body.get("stream_options") or {}).get("include_usage"):
+            chunks.append(sse({**fields, "choices": [], "usage": reply["usage"]}))
+        return Response(b"".join([*chunks, b"data: [DONE]\n\n"]), media_type="text/event-stream")
 
     async def route(self):
         routing = self.body
@@ -525,6 +620,7 @@ class ProxyRequest:
                 self.summarize,
                 peer=self.peer,
                 budget=Budget(self.config.prepare_timeout_seconds),
+                step_views=self.protocol == "chat" and bool(session_id(dict(self.request.headers))),
             )
             self.record.merge(metrics)
             if self.prepared:
@@ -560,6 +656,15 @@ class ProxyRequest:
             raise SummaryError(f"summary_http_{error.status_code}") from error
         headers.setdefault("content-type", "application/json")
         body = await self.outgoing(body, upstream, prepared)
+        if getattr(prepared, "root", {}).get("policy", {}).get("clm"):
+            # Reject an oversized summary input; the ordinary request can still roll back.
+            field = tool_protocol(prepared.protocol).field
+            counter = clm_budget.InputSize(body, field, upstream["id"], prepared.clm_measurement)
+            units, _ = await asyncio.to_thread(
+                counter.measure, tool_protocol(prepared.protocol).messages(body)
+            )
+            if units > clm_budget.input_target(prepared.context_window):
+                raise SummaryError("context_budget_exhausted")
         call = self.begin_call("summary", upstream, body, headers)
         self.record.attempted = True
         value, status = None, None
@@ -632,9 +737,13 @@ class ProxyRequest:
         """Record a finished reply before the client receives its end."""
         if not (self.capture.finished and self.prepared and self.response.status < 300):
             return
+        if self.prepared.step_views and self.metrics.get("error_reason"):
+            return
         try:
             await self.app.state.kernel.relayed(self.prepared, self.capture)
         except Exception:
+            if self.prepared.step_views and self.prepared.step_views.active:
+                raise
             logger.info(
                 "gateway reply bookkeeping failed; preserving response", extra={"degraded": True}
             )
@@ -662,7 +771,11 @@ class ProxyRequest:
             if self.metrics["status"] >= 300 and "error_reason" not in self.metrics:
                 self.record.fail(self.metrics["status"], "upstream_error")
             # Each step fails on its own: the record is written whatever happens here.
-            if self.response.status < 300 and self.prepared:
+            if (
+                self.response.status < 300
+                and self.prepared
+                and not (self.prepared.step_views and self.metrics.get("error_reason"))
+            ):
                 try:
                     await self.completed()
                 except Exception:
@@ -691,6 +804,7 @@ class ProxyRequest:
             if self.response.status < 300 and self.prepared:
                 await self.save()
         finally:
+            await self.abort_step()
             await self.record.emit()
 
     async def completed(self):
@@ -791,6 +905,8 @@ class ProxyRequest:
         }
 
         async def send(payload, timeout):
+            if prepared.step_views:
+                await prepared.step_views.advance(payload["messages"], self.step_lease_seconds())
             # A total tool deadline also bounds the whole continuation, body included.
             self.model_call = self.begin_call(
                 "tool_continuation", self.upstream, payload, self.headers

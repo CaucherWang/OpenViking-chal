@@ -373,11 +373,15 @@ class ContentWriteCoordinator:
         self,
         *,
         task_factory: Callable[[], Awaitable[Any]],
+        lock_guard: PathLockGuard,
         result: Dict[str, Any],
         ctx: RequestContext,
         resource_id: str,
     ) -> None:
         task = await task_factory()
+        # Content, snapshots and the task identity are durable. Its remaining
+        # status updates only touch the task record, not the locked files.
+        await lock_guard.close()
         tracker = get_task_tracker()
         await tracker.start(
             task.task_id,
@@ -1043,11 +1047,11 @@ class ContentWriteCoordinator:
                 if defer_processing and not file_only:
                     await self._complete_content_write_task_directly(
                         task_factory=root_task_factory,
+                        lock_guard=lock_guard,
                         result=result,
                         ctx=ctx,
                         resource_id=normalized_root,
                     )
-                    await lock_guard.close()
                     lock_settled = True
                     return result
 

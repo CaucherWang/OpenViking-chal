@@ -16,6 +16,11 @@ class RecordKind(str, Enum):
     CLIENT_TOOLS = "client_tools"
     HIDDEN = "hidden"
     REPLACEMENT = "replacement"
+    CLM_BUDGET_VIEW = "clm_budget_view"
+    CLM_VIEW = "clm_view"
+    CLM_NUDGE_STATE = "clm_nudge_state"
+    CLM_STATUS = "clm_status"
+    CLM_CLI_STATUS = "clm_cli_status"
     # The session whose model produced the reply ending at the anchor.
     REPLY = "reply"
     # Reasoning the upstream returned for the reply item at the anchor, for clients that drop it.

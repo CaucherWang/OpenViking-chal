@@ -29,7 +29,11 @@ from openviking.server.gateway_host import ScopedRoute, create_embedded_gateway
 from openviking.server.identity import Role
 from openviking.server.models import ERROR_CODE_TO_HTTP_STATUS, ErrorInfo, Response
 from openviking.server.profile_middleware import ProfileMiddleware
-from openviking.server.request_id import REQUEST_ID_HEADER, RequestIdMiddleware
+from openviking.server.request_id import (
+    REQUEST_ID_HEADER,
+    RequestIdMiddleware,
+    request_log_fields,
+)
 from openviking.server.routers import (
     acl_router,
     admin_router,
@@ -629,13 +633,14 @@ def create_app(
         )
 
     # Catch-all for unhandled exceptions so clients always get JSON
-    async def general_error_handler(_request: Request, exc: Exception):
+    async def general_error_handler(request: Request, exc: Exception):
+        fields = request_log_fields(request.scope)
         mapped = map_exception(exc)
         if mapped is not None:
             http_status = ERROR_CODE_TO_HTTP_STATUS.get(mapped.code, 500)
             logger.warning(
                 "Mapped unhandled exception to structured API error",
-                extra={"error_code": mapped.code, "error_message": mapped.message},
+                extra={**fields, "error_code": mapped.code, "error_message": mapped.message},
                 exc_info=exc,
             )
             return JSONResponse(
@@ -650,7 +655,7 @@ def create_app(
                 ).model_dump(),
             )
 
-        logger.exception("Unhandled exception")
+        logger.exception("Unhandled exception", extra=fields)
         return JSONResponse(
             status_code=500,
             content=Response(

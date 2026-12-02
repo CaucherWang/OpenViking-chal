@@ -5,6 +5,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import logging
+import time
 from collections.abc import Iterator
 from threading import Lock
 from typing import Any, BinaryIO, Dict, List, Union
@@ -83,6 +86,36 @@ def ensure_same_encryption_account(src_path: str, dst_path: str) -> None:
         )
 
 
+async def _timed_task_io(method, path, *args, **kwargs):
+    """Split a slow task-file access into scheduling, native I/O and resumption."""
+    submitted = time.monotonic()
+    started = finished = None
+
+    def invoke():
+        nonlocal started, finished
+        started = time.monotonic()
+        try:
+            return method(path, *args, **kwargs)
+        finally:
+            finished = time.monotonic()
+
+    try:
+        return await asyncio.to_thread(invoke)
+    finally:
+        resumed = time.monotonic()
+        if started is not None and finished is not None and resumed - submitted >= 1:
+            record = hashlib.sha256(path.rsplit("/", 1)[-1].encode()).hexdigest()[:16]
+            logging.getLogger(__name__).warning(
+                "Slow task file operation=%s record=%s worker_wait_ms=%.1f "
+                "native_ms=%.1f resume_ms=%.1f",
+                getattr(method, "__name__", "io"),
+                record,
+                (started - submitted) * 1000,
+                (finished - started) * 1000,
+                (resumed - finished) * 1000,
+            )
+
+
 class AsyncAGFSClient:
     """Run blocking AGFS binding client operations off the event loop.
 
@@ -144,14 +177,19 @@ class AsyncAGFSClient:
     async def run(self, method_name: str, /, *args: Any, **kwargs: Any) -> Any:
         """Run a sync method off-thread, settling I/O before propagating cancellation."""
         method = getattr(self._client, method_name)
+        dispatch = asyncio.to_thread
+        if method_name in {"read", "write"} and args and isinstance(args[0], str):
+            path = args[0]
+            if path.startswith("/local/") and "/_system/tasks/" in path and path.endswith(".json"):
+                dispatch = _timed_task_io
         try:
-            return await run_to_completion(lambda: asyncio.to_thread(method, *args, **kwargs))
+            return await run_to_completion(lambda: dispatch(method, *args, **kwargs))
         except TypeError as exc:
             message = str(exc)
             if "ctx" not in kwargs or "unexpected keyword argument 'ctx'" not in message:
                 raise
             kwargs.pop("ctx")
-            return await run_to_completion(lambda: asyncio.to_thread(method, *args, **kwargs))
+            return await run_to_completion(lambda: dispatch(method, *args, **kwargs))
 
     async def ls(
         self,

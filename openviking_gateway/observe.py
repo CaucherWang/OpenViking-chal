@@ -57,6 +57,8 @@ REASONS = {
     "upstream_endpoint_mismatch": Reason(404, "gateway", "config_error"),
     "response_unknown": Reason(404, "gateway", "config_error"),
     "response_upstream_disallowed": Reason(403, "gateway", "config_error"),
+    "context_budget_exhausted": Reason(400, "gateway", "config_error"),
+    "session_step_conflict": Reason(409, "gateway", "config_error"),
     "upstream_key_missing": Reason(401, "gateway", "config_error"),
     "coding_plan_disabled": Reason(403, "gateway", "config_error"),
     "store_unavailable": Reason(503, "gateway", "gateway_internal"),
@@ -315,6 +317,12 @@ class RequestRecord:
         status, reason, origin, detail, headers = classify(error)
         self.fail(status, reason, origin)
         body = {"reason": reason, "detail": detail, "request_id": self.metrics["request_id"]}
+        if reason == "context_budget_exhausted":
+            body["error"] = {
+                "code": "context_length_exceeded",
+                "type": "invalid_request_error",
+                "message": detail,
+            }
         if reason == "openviking_version_mismatch":
             body["required_version"] = self.app.state.config.min_server_version
         return JSONResponse(body, status_code=status, headers={**headers, **self.headers(True)})

@@ -37,6 +37,20 @@ def _resolve_request_id(scope: Scope) -> tuple[str, bool]:
     return str(uuid.uuid4()), invalid
 
 
+def request_log_fields(scope: Scope) -> dict[str, str | None]:
+    """Read request-local log fields even after the inner tracing middleware has exited."""
+    state = scope.get("state", {})
+    root = state.get("root_span_attrs")
+    if root is not None and root.request_id != state.get("request_id"):
+        root = None
+    return {
+        "account_id": root.account_id if root is not None else None,
+        "user_id": root.user_id if root is not None else None,
+        "http_method": scope["method"],
+        "http_route": scope_route_template(scope),
+    }
+
+
 class RequestIdMiddleware:
     """Validate, bind, return, and log one request ID per HTTP request."""
 
@@ -82,16 +96,15 @@ class RequestIdMiddleware:
             finally:
                 if scope["path"] not in _IGNORED_COMPLETION_ROUTES:
                     duration_ms = (time.perf_counter() - started_at) * 1000
-                    route = scope_route_template(scope)
+                    fields = request_log_fields(scope)
                     _completion_logger.info(
                         "HTTP request completed method=%s route=%s status=%d duration_ms=%.1f",
                         method,
-                        route,
+                        fields["http_route"],
                         status_code,
                         duration_ms,
                         extra={
-                            "http_method": method,
-                            "http_route": route,
+                            **fields,
                             "http_status_code": status_code,
                             "duration_ms": duration_ms,
                         },

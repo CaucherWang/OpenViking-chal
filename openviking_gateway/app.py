@@ -23,6 +23,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .capture import SWEEP_SECONDS
 from .client import CALL, CallContext, VikingClient, VikingError
+from .clm import WorkingSet
+from .clm_cli import LiveContextCLI
 from .config import PUBLIC_OPENVIKING_URLS, GatewayConfig, normalize_url
 from .kernel import MemoryKernel
 from .management import (
@@ -163,8 +165,15 @@ def create_app(config: GatewayConfig, *, openviking_url: str, vlm_source=None, e
                     config.openviking_breaker_failures,
                     config.openviking_breaker_seconds,
                 )
+                working_set = WorkingSet(app.state.viking)
+                app.state.live_context_cli = LiveContextCLI(working_set, store.replay)
                 app.state.kernel = MemoryKernel(
-                    store, app.state.viking, config.openviking_auto_commit, management
+                    store,
+                    app.state.viking,
+                    config.openviking_auto_commit,
+                    management,
+                    working_set=working_set,
+                    live_context_cli=app.state.live_context_cli,
                 )
                 # The first probe runs in the background: an embedded server is not listening yet.
                 app.state.health = {"status": "starting"}
@@ -185,6 +194,7 @@ def create_app(config: GatewayConfig, *, openviking_url: str, vlm_source=None, e
                     for task in maintenance:
                         task.cancel()
                     await app.state.kernel.capture.close()
+                    await app.state.live_context_cli.expire(all_handoffs=True)
                     await asyncio.gather(*maintenance, return_exceptions=True)
         finally:
             await close()
@@ -212,6 +222,7 @@ def create_app(config: GatewayConfig, *, openviking_url: str, vlm_source=None, e
         while True:
             try:
                 await store.expire(time.time() - config.session_ttl_seconds)
+                await app.state.live_context_cli.expire()
                 await management.expire_logs(time.time() - config.log_retention_days * 86400)
                 await asyncio.sleep(3600)
             except Exception:

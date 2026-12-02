@@ -11,7 +11,17 @@ from .records import RecordKind as K
 # Records that rewrite a history prefix. A request inherits them from the sessions
 # whose replies its history contains: model output does not collide by chance,
 # while client-authored text such as an opening prompt does.
-INHERITED = {K.INJECTION, K.HIDDEN, K.REPLACEMENT, K.REASONING}
+INHERITED = {
+    K.INJECTION,
+    K.HIDDEN,
+    K.REPLACEMENT,
+    K.REASONING,
+    K.CLM_VIEW,
+    K.CLM_BUDGET_VIEW,
+    K.CLM_STATUS,
+    K.CLM_NUDGE_STATE,
+    K.CLM_CLI_STATUS,
+}
 
 
 class ReplayStore(Protocol):

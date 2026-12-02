@@ -6,6 +6,7 @@ import copy
 
 import orjson
 
+from .clm import definitions as clm_definitions
 from .notices import clip, tool_head
 from .protocols import replays_reasoning
 from .tool_protocols import tool_protocol
@@ -110,7 +111,7 @@ def select_tools(catalog, policy):
                 },
             }
         )
-    return [*selected, *native_definitions(selected, policy)]
+    return [*selected, *native_definitions(selected, policy), *clm_definitions(policy)]
 
 
 def notice_head(item):
