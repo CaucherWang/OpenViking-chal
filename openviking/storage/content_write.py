@@ -2052,7 +2052,9 @@ class ContentWriteCoordinator:
                             lease=lease,
                         )
                         await lock_guard.close()
-                        await enqueue_directory_refresh(parent.uri, 1, ctx=ctx)
+                        # Session working files must not enqueue follow-up work.
+                        if working_set_session(uri) is None:
+                            await enqueue_directory_refresh(parent.uri, 1, ctx=ctx)
                 return result
             refresh = (
                 {
