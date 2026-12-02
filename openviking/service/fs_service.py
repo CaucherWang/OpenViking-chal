@@ -23,6 +23,7 @@ from openviking.core.namespace import (
     content_owner_context_for_uri,
     context_type_for_uri,
     is_session_uri,
+    is_working_set_handoff,
     uri_leaf_name,
     uri_parts,
     working_set_session,
@@ -722,6 +723,10 @@ class FSService:
                 recursive=recursive,
             )
 
+        if is_working_set_handoff(uri):
+            async with self.working_set_access(uri, ctx):
+                return await execute()
+
         result, _task_id = await run_tracked_operation(
             "fs_rm",
             account_id=ctx.account_id,
@@ -743,11 +748,13 @@ class FSService:
         await viking_fs._ensure_access(uri, ctx, action=AclAction.MANAGE)
         delete_ctx = replace(ctx, bypass_acl=True)
         namespace_policy = namespace_policy_for_uri(uri)
-        if namespace_policy.processing_mode is NamespaceProcessingMode.FILE_ONLY:
-            result = await viking_fs.rm(uri, recursive=recursive, ctx=delete_ctx, no_vector=True)
+        file_only = namespace_policy.processing_mode is NamespaceProcessingMode.FILE_ONLY
+        if file_only or is_working_set_handoff(uri):
+            result = await viking_fs.rm(uri, recursive=recursive, ctx=delete_ctx, no_vector=file_only)
             if isinstance(result, dict):
                 result["semantic_status"] = "skipped"
-                result["vector_status"] = "skipped"
+                if file_only:
+                    result["vector_status"] = "skipped"
             return result
 
         context_type = context_type_for_uri(uri)

@@ -46,10 +46,12 @@ class WorkingSet:
             directory += f"/handoffs/{branch}"
         return f"{directory}/{FILE_NAME}"
 
-    async def save(self, key, uri, text):
+    async def save(self, key, uri, text, *, open_handoff=False):
         if len(text.encode("utf-8")) > MAX_FILE_BYTES:
             raise ValueError("Context file exceeds 16 MiB.")
         body = {"uri": uri, "content": text, "wait": True, "defer_processing": True}
+        if open_handoff:
+            body["open_cli_handoff"] = True
         try:
             await self.viking.request(
                 "POST", "/api/v1/content/write", key, body, timeout=WORKING_FILE_TIMEOUT
@@ -66,10 +68,10 @@ class WorkingSet:
     async def remove_handoff(self, key, uri):
         query = urlencode({"uri": uri})
         try:
-            await self.viking.request("DELETE", f"/api/v1/fs?{query}", key, timeout=2)
-        except VikingError:
-            # The handoff is already closed. A failed cleanup cannot apply an old edit.
-            pass
+            await self.viking.request("DELETE", f"/api/v1/fs?{query}", key, timeout=WORKING_FILE_TIMEOUT)
+        except VikingError as error:
+            if error.reason != "openviking_http_404":
+                raise
 
 
 EDIT_GUIDANCE = """Keep important facts, exact identifiers, decisions, failed approaches
@@ -88,8 +90,9 @@ once per line (or use "global":true, like s///g). For precise line edits, use
 when you need to inspect the file. Keep the headers of sections you retain.
 {EDIT_GUIDANCE}"""
 
-CLI_PROMPT = f"""Your OV live context is a text file named {FILE_NAME}. In your
-normal shell or exec tool, use the file URI from the latest Gateway status. For example:
+CLI_PROMPT = f"""Your OV live context is a text file named {FILE_NAME}. Each shell
+turn has its own file URI. Copy it from the latest Gateway status for that turn.
+Read, edit and write that same URI in one shell command. For example:
 tmp=$(mktemp) && trap 'rm -f "$tmp" "$tmp.edited"' EXIT &&
   ov get "$URI" "$tmp" && sed 's/obsolete text/short summary/' "$tmp" > "$tmp.edited" &&
   ov write "$URI" --from-file "$tmp.edited" --defer-processing --wait

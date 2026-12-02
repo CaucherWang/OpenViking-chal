@@ -126,6 +126,8 @@ logger = get_logger(__name__)
 class WorkingSetEdit:
     ctx: RequestContext
     committed: bool = False
+    # Plain working files can be created or replaced. Only the gateway opens a per-turn file.
+    open_handoff: bool | None = None
 
 
 working_set_edit: ContextVar[WorkingSetEdit | None] = ContextVar("working_set_edit", default=None)
@@ -275,6 +277,14 @@ class ContentWriteCoordinator:
                 previous = await fs.read_file_bytes(uri, ctx=ctx)
             except NotFoundError:
                 previous = None
+
+            if edit.open_handoff is False and previous is None:
+                raise ConflictError(
+                    "This working file is closed or unknown. Use the file URI in the latest Gateway status.",
+                    resource=uri,
+                )
+            if edit.open_handoff is True and previous is not None:
+                raise ConflictError("The CLI working file is already open.", resource=uri)
 
             async def commit_working_set():
                 try:

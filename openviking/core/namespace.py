@@ -108,6 +108,14 @@ def working_set_session(uri: str) -> str | None:
     return None
 
 
+def is_working_set_handoff(uri: str) -> bool:
+    session = working_set_session(uri)
+    if not session:
+        return False
+    parts = uri_parts(uri)[len(uri_parts(session)):]
+    return len(parts) == 3 and parts[0] == "handoffs" and parts[2] == "LIVE_CTX_MAIN.txt"
+
+
 def uri_depth(uri: str) -> int:
     """Return the number of normalized Viking URI path segments."""
     return len(uri_parts(uri))

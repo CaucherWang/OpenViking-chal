@@ -72,7 +72,7 @@ class LiveContextCLI:
         uri = request.clm_status["uri"]
         key = request.working_context_key
         document = clm.ContextFile(body, request.protocol)
-        await self.working_set.save(key, uri, document.text)
+        await self.working_set.save(key, uri, document.text, open_handoff=True)
         handoff = Handoff(
             uri,
             key,
@@ -150,11 +150,11 @@ class LiveContextCLI:
         )
 
     async def close(self, handoff):
+        await self.working_set.remove_handoff(handoff.key, handoff.uri)
         for anchor in handoff.anchors:
             lookup = handoff.scope, handoff.session, anchor
             if self.by_reply.get(lookup) is handoff:
                 self.by_reply.pop(lookup)
-        await self.working_set.remove_handoff(handoff.key, handoff.uri)
 
     async def expire(self, *, all_handoffs=False):
         now = time.monotonic()

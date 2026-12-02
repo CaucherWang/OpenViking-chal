@@ -215,6 +215,37 @@ async def test_working_set_write_without_wait_flag_is_ready_on_return(client, mo
     register.assert_not_awaited()
 
 
+async def test_cli_handoff_writes_need_an_open_file_and_cleanup_runs_inline(client, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from openviking.service.task_tracker import TaskTracker
+
+    register = AsyncMock(side_effect=AssertionError("temporary CLI file registered a task"))
+    monkeypatch.setattr(TaskTracker, "create", register)
+    base = "viking://~/working_set/test-cli/handoffs"
+    uri = base + "/current/LIVE_CTX_MAIN.txt"
+    other = base + "/wrong/LIVE_CTX_MAIN.txt"
+
+    async def write(path, text, **options):
+        return await client.post(
+            "/api/v1/content/write",
+            json={"uri": path, "content": text, "defer_processing": True, **options},
+        )
+
+    assert (await write(uri, "before", open_cli_handoff=True)).status_code == 200
+    assert (await write(uri, "overwrite opening", open_cli_handoff=True)).status_code == 409
+    assert (await write(other, "wrong", mode="create")).status_code == 409
+    assert (await write(uri, "after")).status_code == 200
+    read = await client.get("/api/v1/content/read", params={"uri": uri, "raw": "true"})
+    assert read.json()["result"] == "after"
+    removed = await client.delete("/api/v1/fs", params={"uri": uri})
+    assert removed.status_code == 200, removed.text
+    assert (await write(uri, "stale")).status_code == 409
+    assert (await client.get("/api/v1/content/read", params={"uri": uri})).status_code == 404
+    assert (await write(other, "fresh", open_cli_handoff=True)).status_code == 200
+    register.assert_not_awaited()
+
+
 @pytest.mark.parametrize("previous", [None, "previous"])
 async def test_working_set_disconnect_undoes_inflight_native_write(
     app, client, service, monkeypatch, previous

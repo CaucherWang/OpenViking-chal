@@ -88,3 +88,20 @@ async def test_unanswered_working_set_write_is_not_replayed(reason):
     with pytest.raises(ValueError):
         await clm.WorkingSet(client).save("key", "uri", "edited")
     client.request.assert_awaited_once()
+
+
+async def test_closing_a_cli_file_forgets_its_reply_only_after_ov_confirms():
+    from openviking_gateway.clm_cli import LiveContextCLI
+
+    client = SimpleNamespace(request=AsyncMock(side_effect=[
+        VikingError("openviking_timeout"), VikingError("openviking_http_404", 404)
+    ]))
+    cli = LiveContextCLI(clm.WorkingSet(client), None)
+    handoff = SimpleNamespace(scope="s", session="one", anchors=("reply",), key="key", uri="viking://file")
+    cli.by_reply["s", "one", "reply"] = handoff
+    with pytest.raises(VikingError):
+        await cli.close(handoff)
+    assert cli.active(handoff)
+    await cli.close(handoff)
+    assert not cli.active(handoff)
+    assert all(call.kwargs["timeout"] == clm.WORKING_FILE_TIMEOUT for call in client.request.await_args_list)

@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from openviking.core.namespace import (
     is_hidden_by_actor_peer_view,
+    is_working_set_handoff,
     may_include_hidden_actor_peers,
     resolve_uri,
     working_set_session,
@@ -48,6 +49,7 @@ class WriteContentRequest(BaseModel):
     uri: str
     content: str
     mode: str = "replace"
+    open_cli_handoff: bool = False
     wait: bool = False
     use_snapshot: bool = False
     timeout: float | None = Field(
@@ -348,6 +350,10 @@ async def write(
     service = get_service()
     uri = validate_request_viking_uri(resolve_path_variables(request.uri), _ctx)
 
+    handoff = is_working_set_handoff(uri)
+    if request.open_cli_handoff and not handoff:
+        raise HTTPException(400, "Only a CLI working-set handoff can be opened")
+
     async def execute():
         return await run_operation(
             operation="content.write",
@@ -374,7 +380,9 @@ async def write(
             async with service.fs.working_set_access(uri, _ctx):
                 return await execute()
 
-        token = working_set_edit.set(WorkingSetEdit(_ctx))
+        token = working_set_edit.set(
+            WorkingSetEdit(_ctx, open_handoff=request.open_cli_handoff if handoff else None)
+        )
         try:
             execution = await _connected_write(connection, session_write)
         finally:
