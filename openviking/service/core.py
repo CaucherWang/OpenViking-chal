@@ -974,8 +974,6 @@ class OpenVikingService:
             self._rule_cleanup_scheduler = None
             logger.info("RuleCleanupScheduler stopped")
 
-        if self._queue_manager and self._queue_manager.semantic_processor:
-            await self._queue_manager.semantic_processor.wait_directory_refreshes()
         await self._resource_service.close_background_tasks()
         if self._queue_manager:
             await asyncio.to_thread(self._queue_manager.stop)
