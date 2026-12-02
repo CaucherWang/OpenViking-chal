@@ -205,6 +205,29 @@ async def gateway_backend():
                 return response
         raw = await request.read()
         body = json.loads(raw) if raw else {}
+        if request.path in {
+            "/api/v1/content/write",
+            "/api/v1/content/read",
+            "/api/v1/content/download",
+        } or (request.path == "/api/v1/fs" and request.method == "DELETE"):
+            key = request.headers.get("X-API-Key")
+            files = override.setdefault("working_files", {}).setdefault(key, {})
+            if request.method == "POST":
+                assert body["wait"] is True
+                assert body["defer_processing"] is True
+                files[body["uri"]] = body["content"]
+                return web.json_response({"status": "ok", "result": {}})
+            uri = request.query["uri"]
+            if request.method == "DELETE":
+                files.pop(uri, None)
+                return web.json_response({"status": "ok", "result": {}})
+            if uri not in files:
+                return web.json_response({"status": "error"}, status=404)
+            if request.path.endswith("/download"):
+                return web.Response(
+                    body=files[uri].encode(), content_type="application/octet-stream"
+                )
+            return web.json_response({"status": "ok", "result": files[uri]})
         if request.path == "/health":
             key = request.headers.get("X-API-Key", "")
             status = override.get("health_status", {}).get(key, 200)

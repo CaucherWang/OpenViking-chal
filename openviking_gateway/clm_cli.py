@@ -10,8 +10,27 @@ from . import clm
 from .client import VikingError
 from .protocols import strip_thinking
 from .records import RecordKind as K
+from .tool_protocols import hidden_chain, tool_protocol
 
 LEASE_SECONDS = 15 * 60
+
+
+def codex_replayed_output(output):
+    """Project native response items to the form Codex sends with its tool result."""
+    replayed = []
+    for item in output:
+        if item.get("type") not in {"reasoning", "function_call", "custom_tool_call"} and item.get("role") != "assistant":
+            replayed.append(item)
+            continue
+        value = item.copy()
+        value.pop("metadata", None)
+        value.pop("internal_chat_message_metadata_passthrough", None)
+        if value.get("type") in {"message", "reasoning", "function_call"}:
+            value.pop("status", None)
+        if value.get("type") == "reasoning":
+            value.setdefault("content", None)
+        replayed.append(value)
+    return replayed
 
 
 @dataclass
@@ -31,12 +50,25 @@ class Handoff:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
+def responses_user_chain(messages):
+    return hidden_chain(codex_replayed_output(messages), "responses")
+
+
 class LiveContextCLI:
     def __init__(self, working_set, replay):
         self.working_set, self.replay = working_set, replay
         self.by_reply = {}
 
-    async def open(self, request, body, tail, anchors):
+    async def open(self, request, body, tail, anchors, *, visible=None):
+        if visible is not None:
+            adapter = tool_protocol("responses")
+            history = adapter.strip_lead(adapter.messages(request.original))
+            prefix = await asyncio.to_thread(responses_user_chain, history)
+            dropped, _ = adapter.split_reasoning(visible)
+            anchors = tuple(dict.fromkeys(
+                hidden_chain(codex_replayed_output(items), "responses", prefix)[-1]
+                for items in (visible, dropped) if items
+            ))
         uri = request.clm_status["uri"]
         key = request.working_context_key
         document = clm.ContextFile(body, request.protocol)
@@ -58,17 +90,25 @@ class LiveContextCLI:
         for anchor in anchors:
             self.by_reply[request.scope, request.session, anchor] = handoff
 
-    async def consume(self, scope, session, chain, key):
+    async def consume(self, scope, session, chain, key, *, user_messages=None):
+        lookup = chain
+        if user_messages is not None:
+            if not any(s == scope and sid == session for s, sid, _ in self.by_reply):
+                return None
+            lookup = await asyncio.to_thread(responses_user_chain, user_messages)
+            if len(lookup) != len(chain):
+                return None
         handoff = next(
             (
-                self.by_reply[scope, session, anchor]
-                for anchor in reversed(chain)
-                if (scope, session, anchor) in self.by_reply
+                (self.by_reply[scope, session, anchor], chain[i])
+                for i in range(len(lookup) - 1, -1, -1)
+                if (anchor := lookup[i]) and (scope, session, anchor) in self.by_reply
             ),
             None,
         )
         if handoff is None:
             return None
+        handoff, matched = handoff
         if handoff.lock.locked():
             return "The context edit is already being consumed."
         async with handoff.lock:
@@ -88,7 +128,7 @@ class LiveContextCLI:
                     )
                     if candidate is not None:
                         value = clm.snapshot([*candidate, *handoff.tail], handoff.upstream_id)
-                        for anchor in handoff.anchors:
+                        for anchor in ((matched,) if user_messages is not None else handoff.anchors):
                             await self.replay.put(scope, session, K.CLM_VIEW, anchor, value)
                     else:
                         receipt = None

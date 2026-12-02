@@ -10,6 +10,7 @@ import orjson
 
 from . import clm, clm_budget
 from .blocks import block
+from .clm_cli import codex_replayed_output
 from .compaction import cut_messages
 from .kernel import Budget
 from .notices import tool_tail
@@ -439,6 +440,13 @@ class HiddenToolLoop:
                 other = reply_chain(self.prepared, dropped)[-1]
                 if other != anchor:
                     anchors.append(other)
+            if cli_prefix is not None and self.protocol == "responses":
+                # Codex omits transport metadata when returning the shell result.
+                # Keep the full branch prefix, tool call identity and input in the match.
+                replayed = codex_replayed_output(visible)
+                client_anchor = reply_chain(self.prepared, replayed)[-1]
+                if client_anchor not in anchors:
+                    anchors.append(client_anchor)
             for endpoint in anchors:
                 if tier_changed:
                     await self.store.replay.put(
@@ -466,6 +474,7 @@ class HiddenToolLoop:
                             {**self.body, self.adapter.field: cli_prefix},
                             tail,
                             tuple(anchors),
+                            visible=visible if self.protocol == "responses" else None,
                         )
                 except ValueError:
                     degrade(self.prepared.metrics, "working_set_write_failed", primary=False)
