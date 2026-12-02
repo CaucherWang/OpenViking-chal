@@ -11,11 +11,10 @@ import asyncio
 import copy
 import re
 from bisect import bisect_left
-from itertools import accumulate
+from itertools import accumulate, chain, repeat
 from urllib.parse import urlencode
 from weakref import WeakValueDictionary
 
-import async_timeout
 import orjson
 
 from .blocks import block as context_block
@@ -32,11 +31,7 @@ EDIT = "openviking_edit_context"
 LEGACY_EDIT = "openviking_context_bash"
 FILE_NAME = "LIVE_CTX_MAIN.txt"
 MAX_FILE_BYTES = 16 * 1024 * 1024
-WORKING_FILE_WRITE_SECONDS = 60
-# A separate storage operation can hold the exact path while a gateway write
-# waits. Spread explicit conflict retries over time without extending the
-# request's existing deadline.
-WORKING_FILE_CONFLICT_DELAYS = (0.05, 0.15, 0.35, 1, 2, 4, 8, 8, None)
+WORKING_FILE_CONFLICT_DELAYS = (0.05, 0.15, 0.35, 1, 2, 4)
 
 
 class WorkingSet:
@@ -58,21 +53,19 @@ class WorkingSet:
             raise ValueError("Context file exceeds 16 MiB.")
         body = {"uri": uri, "content": text, "wait": True, "defer_processing": True}
         try:
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + self.viking.budget(WORKING_FILE_WRITE_SECONDS)
             lock = self._writes.setdefault((digest(key), uri), asyncio.Lock())
-            async with async_timeout.timeout_at(deadline), lock:
-                for delay in WORKING_FILE_CONFLICT_DELAYS:
+            async with lock:
+                for delay in chain(WORKING_FILE_CONFLICT_DELAYS, repeat(8)):
                     try:
                         await self.viking.request(
                             "POST", "/api/v1/content/write", key, body,
-                            timeout=self.viking.budget(deadline - loop.time()),
+                            timeout=None,
                         )
                         return
                     except VikingError as error:
                         # Only retry a rejected write. An unanswered write can
                         # still commit on the server and must not be replayed here.
-                        if error.reason != "openviking_http_409" or delay is None:
+                        if error.reason != "openviking_http_409":
                             raise
                         await asyncio.sleep(delay)
         except (asyncio.TimeoutError, VikingError) as error:
@@ -81,7 +74,7 @@ class WorkingSet:
     async def read(self, key, uri):
         query = urlencode({"uri": uri, "raw": "true"})
         return await self.viking.request(
-            "GET", f"/api/v1/content/read?{query}", key, timeout=self.viking.budget(5)
+            "GET", f"/api/v1/content/read?{query}", key, timeout=None
         )
 
     async def remove_handoff(self, key, uri):

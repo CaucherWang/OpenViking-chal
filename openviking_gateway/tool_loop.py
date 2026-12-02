@@ -6,12 +6,12 @@ import asyncio
 import sys
 import time
 
-import async_timeout
 import orjson
 
 from . import clm, clm_budget
 from .blocks import block
 from .compaction import cut_messages
+from .kernel import Budget
 from .notices import tool_tail
 from .observe import degrade
 from .protocols import SSEDecoder, replays_reasoning, strip_thinking, usage_of
@@ -75,7 +75,7 @@ class HiddenToolLoop:
         # call is the client's, nothing runs, and the reply takes as long as it takes.
         self.allowed = executor.allowed if prepared.tools_active else set()
         seconds = self.policy.get("tool_total_seconds")
-        self.deadline = time.monotonic() + seconds if prepared.tools_active and seconds else None
+        self.budget = Budget(seconds if prepared.tools_active else 0)
         self.adapter.lead_with(prepared.reply_lead)
         self.transcript, self.usage, self.counted = [], {}, {}
         self.final, self.hidden, self.window = None, False, None
@@ -204,6 +204,10 @@ class HiddenToolLoop:
             self.adapter.load(value)
         self.round = self.adapter.end()
 
+    async def save_working_context(self, text):
+        with self.budget.paused():
+            await self.prepared.save_working_context(text)
+
     async def execute_clm(self, calls, closed, *, client_calls=False):
         results = []
         changed = False
@@ -235,7 +239,7 @@ class HiddenToolLoop:
                     orjson.loads(call["function"]["arguments"]),
                     self.policy,
                     self.prepared.context_window,
-                    save=self.prepared.save_working_context,
+                    save=self.save_working_context if self.prepared.save_working_context else None,
                 )
                 if candidate is not None:
                     self.body[field] = candidate
@@ -456,12 +460,13 @@ class HiddenToolLoop:
                 messages = self.body[self.adapter.field]
                 tail = messages[len(cli_prefix) :] or visible
                 try:
-                    await self.cli.open(
-                        self.prepared,
-                        {**self.body, self.adapter.field: cli_prefix},
-                        tail,
-                        tuple(anchors),
-                    )
+                    with self.budget.paused():
+                        await self.cli.open(
+                            self.prepared,
+                            {**self.body, self.adapter.field: cli_prefix},
+                            tail,
+                            tuple(anchors),
+                        )
                 except ValueError:
                     degrade(self.prepared.metrics, "working_set_write_failed", primary=False)
         changed = self.clm_changed or self.prepared.clm_budget_changed
@@ -545,7 +550,7 @@ class HiddenToolLoop:
 
     async def run(self, response, send):
         """Publish the terminal event only after the exact transcript is durable."""
-        limit = async_timeout.timeout_at(self.deadline)
+        limit = self.budget.limit()
         try:
             async with limit:
                 while True:
@@ -595,7 +600,7 @@ class HiddenToolLoop:
                             for event in self.adapter.terminal(self.final):
                                 yield self.adapter.encode(event)
                         return
-                    remaining = self.deadline and max(0.01, self.deadline - time.monotonic())
+                    remaining = self.budget.deadline and max(0.01, self.budget.deadline - time.monotonic())
                     if self.policy.get("clm"):
                         before = self.body[self.adapter.field]
                         if (
@@ -639,7 +644,7 @@ class HiddenToolLoop:
             # The upstream's own wait can run out before the loop's deadline. The clock
             # decides, not only the flag: on Python 3.10 an inner timer that fired at the
             # same time turns the cancellation into a TimeoutError and the flag stays unset.
-            reached = self.deadline is not None and time.monotonic() >= self.deadline
+            reached = self.budget.deadline is not None and time.monotonic() >= self.budget.deadline
             if not (limit.expired or reached):
                 raise ToolLoopError(
                     "Model upstream did not answer in time", 504, code="upstream_timeout"

@@ -312,6 +312,11 @@ class ContentWriteCoordinator:
         resolve_conflicts: bool = False,
         defer_processing: bool = False,
     ) -> Dict[str, Any]:
+        parts = uri_parts(uri) if isinstance(uri, str) and uri.startswith("viking://") else []
+        if (len(parts) > 3 and parts[0] == "user" and parts[2] == "working_set") or (
+            len(parts) > 2 and parts[:2] == ["~", "working_set"]
+        ):
+            wait = True
         write = partial(
             self._write,
             uri=uri,

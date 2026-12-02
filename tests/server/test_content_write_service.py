@@ -335,6 +335,8 @@ async def test_shared_resource_creation_inherits_acl_and_preserves_plain_append(
     with pytest.raises(PermissionDeniedError):
         await service.viking_fs.read_file(uri, ctx=outsider)
 
+    # Directory ACL updates take the tree lock, including the background summary files.
+    await service.resources.wait_processed()
     # Resuming inheritance restores user:* manage without adding direct grants.
     restored_acl = await service.fs.delete_acl(parent_uri, ctx=admin)
     assert restored_acl["effective_entries"] == everyone

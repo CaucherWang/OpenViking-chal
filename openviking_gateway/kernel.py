@@ -362,9 +362,10 @@ class MemoryKernel:
             and kind in {"user", "continuation"}
         ):
             # An ordinary OV write becomes model history only on the matching continuation.
-            edit_result = await self.live_context_cli.consume(
-                scope, sid, body_chain, working_context_key
-            )
+            with (budget or Budget(0)).paused():
+                edit_result = await self.live_context_cli.consume(
+                    scope, sid, body_chain, working_context_key
+                )
         records, observations, capture = await self.store.load(
             scope, sid, list(dict.fromkeys(["", *chain, *body_chain])), ancestors
         )

@@ -198,6 +198,22 @@ async def test_single_write_bypasses_tasks_and_queues(
     get_queue.assert_not_called()
 
 
+async def test_working_set_write_without_wait_flag_is_ready_on_return(client, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from openviking.service.task_tracker import TaskTracker
+
+    register = AsyncMock(side_effect=AssertionError("working_set registered a background task"))
+    monkeypatch.setattr(TaskTracker, "create", register)
+    uri = "viking://~/working_set/session/LIVE_CTX_MAIN.txt"
+    response = await client.post("/api/v1/content/write", json={"uri": uri, "content": "updated"})
+    assert response.status_code == 200, response.text
+    assert "task_id" not in response.json()["result"]
+    read = await client.get("/api/v1/content/read", params={"uri": uri, "raw": "true"})
+    assert read.json()["result"] == "updated"
+    register.assert_not_awaited()
+
+
 async def test_inline_write_observes_worker_breaker(client, service, monkeypatch):
     from openviking.utils.circuit_breaker import CircuitBreakerOpen
 
